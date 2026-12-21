@@ -1,0 +1,8 @@
+# dsh-mine-tab bundle patch: one plugin row in the web profile.
+#
+# The host half is empty; the browser half (declared by `dsh.client` in
+# package.json, exports "./client") adds the "我的" (Mine) Conversation view tab
+# to the right of the existing conversation view tabs.
+- insert:
+    - id: mine-tab
+      name: 'dsh-mine-tab'

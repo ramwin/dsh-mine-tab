@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Mine (your inputs and choices)",
+    "description": "Adds a Mine tab to the right of the conversation view tabs (Chat, Trajectory, and others). It lists only what you sent or chose in this session — your messages, question answers, approval decisions, slash commands, and action-card choices — in chronological order, without AI output, so a long session is easy to recall. It opens at the latest item, remembers the reading position across tab switches, shows loading/error states while history loads, offers a Load earlier button that follows the host loading and retry states, and folds long inputs with an expand toggle. Browser-only: it reads the loaded session log and writes no session data. Turning the plugin off removes the tab."
+  }
+}
