@@ -58,5 +58,13 @@
   "author": {
     "name": "ramwin",
     "email": "ramwin@qq.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ramwin/dsh-mine-tab.git"
+  },
+  "homepage": "https://github.com/ramwin/dsh-mine-tab#readme",
+  "bugs": {
+    "url": "https://github.com/ramwin/dsh-mine-tab/issues"
   }
 }
