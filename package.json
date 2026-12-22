@@ -1,6 +1,6 @@
 {
   "name": "dsh-mine-tab",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "DeepSeek Harness 插件：在会话顶部「对话」「轨迹」等标签右侧增加「我的」标签，只列出你自己的输入和选择（消息、问答选择、审批决定、斜杠命令、动作卡片选择），不显示 AI 输出，方便几十轮之后快速回忆起这个会话在做什么。",
   "license": "MIT",
   "type": "module",

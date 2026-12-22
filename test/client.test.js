@@ -11,6 +11,7 @@ const clientSource = readFileSync(join(here, '..', 'lib', 'client.js'), 'utf8')
 function createFakeReact() {
   let hooks = []
   let index = 0
+  const effects = []
   function createElement(type, props, ...children) {
     return { type, props: props ?? {}, children }
   }
@@ -26,13 +27,15 @@ function createFakeReact() {
     if (!(slot in hooks)) hooks[slot] = { current: initial }
     return hooks[slot]
   }
-  function useEffect() {}
+  function useEffect(fn) { effects.push(fn) }
   function useLayoutEffect() {}
   let idSeq = 0
   function useId() { idSeq += 1; return `dsh-mine-test-${idSeq}` }
   return {
     api: { createElement, useState, useRef, useEffect, useLayoutEffect, useId },
-    reset() { hooks = []; index = 0 },
+    effects,
+    beginRender() { index = 0 },
+    reset() { hooks = []; index = 0; effects.length = 0 },
   }
 }
 
@@ -766,6 +769,123 @@ function findAll(react, node, predicate, props = {}) {
   const found = predicate(node) ? [node] : []
   return found.concat((node.children ?? []).flatMap(child => findAll(react, child, predicate, props)))
 }
+
+test('auto-load decision stops at the default count or when history is unavailable', () => {
+  const { api } = loadClient()
+  const decide = api.__test.shouldAutoLoadOlder
+  const base = {
+    itemCount: 0, hasMore: true, openState: 'open', olderBusy: false,
+    historyLoadStatus: 'idle', snapshotReady: true,
+  }
+  assert.equal(api.__test.AUTO_LOAD_ITEMS, 20)
+  assert.equal(decide(base), true)
+  assert.equal(decide({ ...base, itemCount: 19 }), true)
+  assert.equal(decide({ ...base, itemCount: 20 }), false)
+  assert.equal(decide({ ...base, hasMore: false }), false)
+  assert.equal(decide({ ...base, openState: 'cold' }), false)
+  assert.equal(decide({ ...base, openState: 'loading' }), false)
+  assert.equal(decide({ ...base, openState: 'error' }), false)
+  assert.equal(decide({ ...base, olderBusy: true }), false)
+  assert.equal(decide({ ...base, historyLoadStatus: 'error' }), false)
+  assert.equal(decide({ ...base, snapshotReady: false }), false)
+})
+
+test('MineView auto-loads older pages until at least 20 items are loaded', async () => {
+  const { api, react } = loadClient()
+  const t = (key, vars = {}) => translate(api.__test.ZH[key] ?? key, vars)
+  const makeItems = (prefix, count) => Array.from({ length: count }, (_, index) => ({
+    key: `${prefix}-${index}`, kind: 'user', seq: index, time: 1_800_000_000_000 + index,
+    text: 'hi', imageCount: 0, imageNames: [], files: [],
+  }))
+  let items = makeItems('a', 2)
+  let pages = 0
+  const props = {
+    t,
+    sessionId: 'session-1',
+    useMineTab: selector => selector({ items }),
+    useSession: selector => selector({
+      hasMore: true, openState: 'open', loadingOlder: false, historyLoadStatus: 'idle',
+    }),
+    useProjection: () => undefined,
+    loadOlder: () => {
+      pages += 1
+      items = [...makeItems(`p${pages}`, 10), ...items]
+      return Promise.resolve(true)
+    },
+  }
+  const flushEffects = async () => {
+    for (const effect of react.effects.splice(0)) effect()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  react.beginRender()
+  api.__test.MineView(props)
+  await flushEffects()
+  assert.equal(pages, 1, 'first page loaded automatically')
+  react.beginRender()
+  api.__test.MineView(props)
+  await flushEffects()
+  assert.equal(pages, 2, 'second page reached 22 items')
+  react.beginRender()
+  api.__test.MineView(props)
+  await flushEffects()
+  assert.equal(pages, 2, 'no further loading once 20 items are loaded')
+})
+
+test('MineView does not repeat an auto-load that made no progress', async () => {
+  const { api, react } = loadClient()
+  const t = (key, vars = {}) => translate(api.__test.ZH[key] ?? key, vars)
+  const item = {
+    key: 'u', kind: 'user', seq: 1, time: 1_800_000_000_000,
+    text: 'hi', imageCount: 0, imageNames: [], files: [],
+  }
+  let pages = 0
+  const props = {
+    t,
+    sessionId: 'session-1',
+    useMineTab: selector => selector({ items: [item] }),
+    useSession: selector => selector({
+      hasMore: true, openState: 'open', loadingOlder: false, historyLoadStatus: 'idle',
+    }),
+    useProjection: () => undefined,
+    loadOlder: () => { pages += 1; return Promise.resolve(false) },
+  }
+  const flushEffects = async () => {
+    for (const effect of react.effects.splice(0)) effect()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+
+  react.beginRender()
+  api.__test.MineView(props)
+  await flushEffects()
+  assert.equal(pages, 1)
+  react.beginRender()
+  api.__test.MineView(props)
+  await flushEffects()
+  assert.equal(pages, 1, 'same stalled state is not retried')
+})
+
+test('MineView waits for the mine snapshot before auto-loading', async () => {
+  const { api, react } = loadClient()
+  const t = (key, vars = {}) => translate(api.__test.ZH[key] ?? key, vars)
+  let pages = 0
+  const props = {
+    t,
+    sessionId: 'session-1',
+    useMineTab: selector => selector(undefined),
+    useSession: selector => selector({
+      hasMore: true, openState: 'open', loadingOlder: false, historyLoadStatus: 'idle',
+    }),
+    useProjection: () => undefined,
+    loadOlder: () => { pages += 1; return Promise.resolve(true) },
+  }
+  react.beginRender()
+  const tree = api.__test.MineView(props)
+  for (const effect of react.effects.splice(0)) effect()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(pages, 0)
+  assert.match(expandElements(react, tree).join(''), /载入历史…/)
+})
 
 test('MineView renders empty state, summary, and load-earlier control', async () => {
   const { api, react } = loadClient()
