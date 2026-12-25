@@ -1079,6 +1079,279 @@ test('long user text collapses with an expand toggle', () => {
   assert.equal(findAll(react, shortTree, node => node.type === 'button').length, 0)
 })
 
+// ---------------------------------------------------------------------------
+// Jump-to-chat
+// ---------------------------------------------------------------------------
+
+test('resolveChatNodeKey maps Mine item keys to the Chat node that owns the same input', () => {
+  const { api } = loadClient()
+  const t = api.__test
+  assert.equal(
+    t.resolveChatNodeKey({ kind: 'user', key: t.conversationContextKey('mine-tab/user', 'm1') }),
+    t.conversationContextKey('input-message', 'm1'),
+  )
+  assert.equal(
+    t.resolveChatNodeKey({ kind: 'command', key: t.conversationContextKey('mine-tab/command', 'c1') }),
+    t.conversationContextKey('command', 'c1'),
+  )
+  assert.equal(
+    t.resolveChatNodeKey({ kind: 'question', key: t.conversationContextKey('mine-tab/question', 'call-1') }),
+    t.conversationContextKey('tool-call', 'call-1'),
+  )
+  assert.equal(
+    t.resolveChatNodeKey({
+      kind: 'question',
+      key: t.conversationContextKey('mine-tab/question', 'call-1'),
+      chatKey: t.conversationContextKey('input-message', 'reply-1'),
+    }),
+    t.conversationContextKey('input-message', 'reply-1'),
+  )
+  assert.equal(t.resolveChatNodeKey({ kind: 'approval', key: t.conversationContextKey('mine-tab/approval', 'a1') }), null)
+  assert.equal(t.resolveChatNodeKey({ kind: 'card', key: t.conversationContextKey('mine-tab/card', 'card-1') }), null)
+  assert.equal(t.resolveChatNodeKey({ kind: 'user', key: 'chat-shaped-key' }), null)
+  assert.equal(t.resolveChatNodeKey(null), null)
+  assert.equal(t.definitionLocalId(t.conversationContextKey('mine-tab/user', 'x'), 'mine-tab/user'), 'x')
+  assert.equal(t.definitionLocalId('nope', 'mine-tab/user'), null)
+  assert.equal(t.definitionLocalId(t.conversationContextKey('mine-tab/user', ''), 'mine-tab/user'), null)
+})
+
+test('chat node selectors escape attribute values safely', () => {
+  const { api } = loadClient()
+  const t = api.__test
+  assert.equal(t.escapeCssAttributeValue('13:input-messagem1'), '13:input-messagem1')
+  assert.equal(t.escapeCssAttributeValue('a"b\\c'), 'a\\"b\\\\c')
+  assert.equal(t.escapeCssAttributeValue('a\nb'), 'a\\a b')
+  assert.equal(t.chatNodeSelector(''), null)
+  assert.equal(t.chatNodeSelector(null), null)
+  assert.equal(t.chatNodeSelector('13:input-message"x'), '[data-chat-node-key="13:input-message\\"x"]')
+})
+
+test('jump older-page decisions stop at page, time, history, or busy limits', () => {
+  const { api } = loadClient()
+  const decide = api.__test.shouldRequestJumpOlder
+  const base = { pages: 0, elapsedMs: 0, hasMore: true, busy: false }
+  assert.equal(api.__test.JUMP_MAX_PAGES, 12)
+  assert.equal(api.__test.JUMP_TIMEOUT_MS, 5000)
+  assert.equal(api.__test.JUMP_HIGHLIGHT_MS, 1500)
+  assert.equal(decide(base), true)
+  assert.equal(decide({ ...base, pages: 11 }), true)
+  assert.equal(decide({ ...base, pages: 12 }), false)
+  assert.equal(decide({ ...base, elapsedMs: 4999 }), true)
+  assert.equal(decide({ ...base, elapsedMs: 5000 }), false)
+  assert.equal(decide({ ...base, hasMore: false }), false)
+  assert.equal(decide({ ...base, busy: true }), false)
+  assert.equal(decide({ ...base, maxPages: 2, pages: 2 }), false)
+  assert.equal(decide({ ...base, maxMs: 10, elapsedMs: 10 }), false)
+})
+
+test('question items record the Chat node key for tool calls, PTC roots, and late replies', () => {
+  const { api } = loadClient()
+  const t = api.__test
+
+  const resultNodes = runDefinition(t.questionDefinition, [
+    askCall(1, 'call-1', [{ id: 'q1', question: 'Q' }]),
+    askResult(2, 'call-1', [{ id: 'q1', selected: ['A'] }]),
+  ])
+  assert.equal(resultNodes[0].chatKey, t.conversationContextKey('tool-call', 'call-1'))
+
+  const ptcNodes = runDefinition(t.questionDefinition, [
+    makeEvent('tool/ptc-dispatch-start', 10, {
+      rootCallId: 'root-1',
+      parentCallId: 'root-1',
+      subCallId: 'root-1:ptc:0',
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'q1', question: '选哪个？' }] },
+    }),
+    makeEvent('tool/ptc-dispatch', 11, {
+      rootCallId: 'root-1',
+      parentCallId: 'root-1',
+      subCallId: 'root-1:ptc:0',
+      name: 'ask_user_question',
+      arguments: { questions: [{ id: 'q1', question: '选哪个？' }] },
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify({ answers: [{ id: 'q1', selected: ['后一个'] }] }) }],
+    }),
+  ])
+  assert.equal(ptcNodes[0].chatKey, t.conversationContextKey('tool-call', 'root-1'))
+
+  const replyPayload = {
+    kind: 'answer_to_pending_question',
+    tool: 'ask_user_question',
+    callId: 'call-late',
+    questions: [{ id: 'q1', question: '晚点再答？' }],
+    answers: [{ id: 'q1', selected: ['好'] }],
+  }
+  const replyNodes = runDefinition(t.questionDefinition, [
+    askCall(20, 'call-late', [{ id: 'q1', question: '晚点再答？' }]),
+    makeEvent('tool/result', 21, {
+      message: {
+        role: 'tool',
+        source: { kind: 'tool', callId: 'call-late' },
+        toolCallId: 'call-late',
+        content: [{ type: 'text', text: 'timed out' }],
+        isError: true,
+      },
+    }, { surfaceOp: 'append' }),
+    userMessage(30, 'reply-1', JSON.stringify(replyPayload), { sourceKind: 'user-question-reply', callId: 'call-late' }),
+  ])
+  assert.equal(replyNodes[0].chatKey, t.conversationContextKey('input-message', 'reply-1'))
+
+  const builder = new t.MineSnapshotBuilder()
+  const snapshot = builder.replace({ nodes: replyNodes })
+  assert.equal(snapshot.items[0].chatKey, t.conversationContextKey('input-message', 'reply-1'))
+})
+
+test('locatable items are clickable with keyboard support and the expand toggle does not jump', () => {
+  const { api, react } = loadClient()
+  const t = (key, vars = {}) => translate(api.__test.ZH[key] ?? key, vars)
+  const key = api.__test
+  const jumped = []
+  const item = {
+    key: key.conversationContextKey('mine-tab/user', 'm1'),
+    kind: 'user',
+    seq: 1,
+    time: 1_800_000_000_000,
+    text: 'x'.repeat(200),
+    imageCount: 0,
+    imageNames: [],
+    files: [],
+  }
+  const tree = api.__test.MineItem({ item, t, cards: undefined, onJump: target => jumped.push(target) })
+  assert.equal(tree.props.role, 'button')
+  assert.equal(tree.props.tabIndex, 0)
+  assert.match(tree.props.className, /is-locatable/)
+  assert.equal(tree.props.title, '在对话中定位这条消息')
+
+  tree.props.onClick({ target: { closest: () => null } })
+  assert.equal(jumped.length, 1)
+  let prevented = 0
+  const keyEvent = {
+    target: tree,
+    currentTarget: tree,
+    key: 'Enter',
+    preventDefault() { prevented += 1 },
+  }
+  tree.props.onKeyDown(keyEvent)
+  assert.equal(jumped.length, 2)
+  assert.equal(prevented, 1)
+  tree.props.onKeyDown({ target: tree, currentTarget: tree, key: ' ', preventDefault() {} })
+  assert.equal(jumped.length, 3)
+  tree.props.onKeyDown({ target: { closest: () => null }, currentTarget: tree, key: 'Enter' })
+  assert.equal(jumped.length, 3)
+  tree.props.onKeyDown({ target: tree, currentTarget: tree, key: 'a' })
+  assert.equal(jumped.length, 3)
+  tree.props.onClick({ target: { closest: selector => selector.includes('button') ? {} : null } })
+  assert.equal(jumped.length, 3)
+
+  const toggle = findAll(react, tree, node => node.type === 'button')[0]
+  let stopped = 0
+  toggle.props.onClick({ stopPropagation() { stopped += 1 } })
+  assert.equal(stopped, 1)
+
+  for (const unlocatable of [
+    { key: key.conversationContextKey('mine-tab/approval', 'a1'), kind: 'approval', seq: 2, time: 1_800_000_000_000, toolName: 'bash', reason: null, outcome: 'allowed-once' },
+    { key: key.conversationContextKey('mine-tab/card', 'card-1'), kind: 'card', seq: 3, time: 1_800_000_000_000, callId: 'card-1', action: 'open', phase: 'dismissed' },
+  ]) {
+    const row = api.__test.MineItem({ item: unlocatable, t, cards: undefined, onJump: () => {} })
+    assert.equal(row.props.role, undefined)
+    assert.equal(row.props.tabIndex, undefined)
+    assert.doesNotMatch(row.props.className, /is-locatable/)
+  }
+})
+
+test('performJump switches to chat, scrolls, highlights, and clears the inline hint', async () => {
+  const { api } = loadClient()
+  const t = api.__test
+  const key = t.conversationContextKey('input-message', 'm1')
+  const classes = new Set()
+  const node = {
+    hidden: false,
+    getBoundingClientRect: () => ({ top: 320, width: 120, height: 40 }),
+    classList: {
+      add: value => classes.add(value),
+      remove: value => classes.delete(value),
+    },
+  }
+  let scrolledTop = null
+  const scroller = {
+    scrollTop: 100,
+    getBoundingClientRect: () => ({ top: 20 }),
+    querySelector: selector => (selector === t.chatNodeSelector(key) ? node : null),
+    scrollTo: (options) => { scrolledTop = options.top },
+  }
+  const clicks = []
+  const tab = { click: () => clicks.push(true) }
+  const calls = []
+  t.setJumpHint('session-1', 'old hint')
+  const ok = await t.performJump({
+    sessionId: 'session-1',
+    itemKey: t.conversationContextKey('mine-tab/user', 'm1'),
+    key,
+    scroller,
+    sessionRoot: { querySelectorAll: () => [tab] },
+    openView: (...args) => { calls.push(['openView', ...args]) },
+    completeViewRequest: () => { calls.push(['complete']) },
+    loadOlder: () => { throw new Error('should not load when the node is present') },
+    hasMore: false,
+    missingMessage: 'missing!',
+    highlightMs: 10,
+  })
+  assert.equal(ok, true)
+  assert.deepEqual(calls, [
+    ['openView', 'chat', { kind: 'mine-jump', key: t.conversationContextKey('mine-tab/user', 'm1') }],
+    ['complete'],
+  ])
+  assert.equal(clicks.length, 1, 'Chat tab is clicked because Chat accepts no focus kind')
+  assert.equal(scrolledTop, 100 + (320 - 20) - t.JUMP_SCROLL_MARGIN)
+  assert.equal(classes.has(t.JUMP_HIGHLIGHT_CLASS), true)
+  assert.equal(t.getJumpHint('session-1'), null)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(classes.has(t.JUMP_HIGHLIGHT_CLASS), false)
+})
+
+test('performJump caps older-page loading and surfaces an inline hint after giving up', async () => {
+  const { api, react } = loadClient()
+  const t = api.__test
+  const translateT = (key, vars = {}) => translate(api.__test.ZH[key] ?? key, vars)
+  let pages = 0
+  let completed = 0
+  const ok = await t.performJump({
+    sessionId: 'session-1',
+    itemKey: t.conversationContextKey('mine-tab/user', 'm1'),
+    key: t.conversationContextKey('input-message', 'm1'),
+    scroller: { querySelector: () => null },
+    sessionRoot: { querySelectorAll: () => [] },
+    openView: () => {},
+    completeViewRequest: () => { completed += 1 },
+    loadOlder: () => { pages += 1; return Promise.resolve(true) },
+    hasMore: true,
+    missingMessage: 'missing!',
+    maxPages: 3,
+    timeoutMs: 1000,
+    initialWaitMs: 1,
+    pageWaitMs: 1,
+    pollMs: 1,
+    highlightMs: 1,
+  })
+  assert.equal(ok, false)
+  assert.equal(pages, 3, 'stops at the page cap instead of looping forever')
+  assert.equal(completed, 1)
+  assert.equal(t.getJumpHint('session-1'), 'missing!')
+
+  const tree = api.__test.MineView({
+    sessionId: 'session-1',
+    t: translateT,
+    useMineTab: selector => selector({ items: [] }),
+    useSession: selector => selector({ hasMore: false, openState: 'open', openError: null, loadingOlder: false, historyLoadStatus: 'idle' }),
+    useProjection: () => undefined,
+    loadOlder: () => Promise.resolve(false),
+  })
+  const hint = findAll(react, tree, node => node.props?.className === 'dsh-mine-jump-hint')[0]
+  assert.ok(hint)
+  assert.equal(hint.props.role, 'status')
+  assert.deepEqual(hint.children, ['missing!'])
+})
+
 test('style uses host theme tokens and the module id matches the package name', () => {
   const { api, definition } = loadClient()
   assert.equal(definition.id, 'dsh-mine-tab')
